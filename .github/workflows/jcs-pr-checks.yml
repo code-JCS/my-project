@@ -1,0 +1,87 @@
+name: JCS PR checks
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: jcs-pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      web: ${{ steps.review.outputs.web }}
+      android: ${{ steps.review.outputs.android }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: review
+        name: Check changed files against the target branch
+        shell: python -I {0}
+        run: |
+          import ast, json, os, pathlib, subprocess, sys
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+          base = "HEAD^1"  # first parent of GitHub's PR test merge
+          names = [os.fsdecode(p) for p in git("diff", "--no-renames", "--name-only", "-z", base, "HEAD").split(b"\0") if p]
+          failures = int(subprocess.run(["git", "diff", "--check", base, "HEAD"]).returncode != 0)
+          checked = 0
+          for name in names:
+              p = pathlib.Path(name)
+              if p.suffix not in {".py", ".json", ".sh", ".bash"}:
+                  continue
+              entry = git("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name)
+              if not entry.startswith((b"100644 ", b"100755 ")):
+                  continue
+              checked += 1
+              try:
+                  data = git("cat-file", "blob", "HEAD:" + name)
+                  if p.suffix == ".py":
+                      compile(data, name, "exec", ast.PyCF_ONLY_AST)
+                  elif p.suffix == ".json":
+                      json.loads(data)
+                  else:
+                      subprocess.run(["bash", "--noprofile", "--norc", "-n"], input=data, check=True)
+              except (ValueError, SyntaxError, subprocess.CalledProcessError) as err:
+                  print(f"FAILED {ascii(name)}: {ascii(str(err))}")
+                  failures += 1
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for key, prefix in [("web", "web-ui/"), ("android", "android/")]:
+                  enabled = any(n.startswith(prefix) for n in names)
+                  print(f"{key}={str(enabled).lower()}", file=out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"Changed paths: {len(names)}. Files syntax-checked: {checked}. Failed checks: {failures}.", file=out)
+          sys.exit(bool(failures))
+  fileserver-web:
+    needs: changes
+    if: github.repository == 'code-JCS/FileServer-JCS-v4' && needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web-ui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+  fileserver-android:
+    needs: changes
+    if: github.repository == 'code-JCS/FileServer-JCS-v4' && needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run Android debug unit tests
+        working-directory: android
+        run: bash ./gradlew --no-daemon :app:testDebugUnitTest
